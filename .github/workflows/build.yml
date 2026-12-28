@@ -57,10 +57,20 @@ jobs:
 
           cd ~/gki/common
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          # تفعيل CFG80211/MAC80211 في إعدادات التجهيز فقط ليتوافق الهيدر مع موديل التليفون
           scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -e CFG80211_WEXT
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) modules_prepare
+
+          # بناء ملف 8188eu.ko مع تعريفات ARM64 و Little Endian
+          make -C ~/out M=~/rtl8188eus \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CONFIG_RTL8188EU=m \
+            CONFIG_PLATFORM_I386_PC=n \
+            CONFIG_PLATFORM_ARM64_RPI=y \
+            KCFLAGS="-DCONFIG_LITTLE_ENDIAN -DODM_ENDIAN_TYPE=ODM_ENDIAN_LITTLE -Wno-error -Wno-undef -Wno-unused-function -Wno-unused-variable -Wno-address -Wno-incompatible-pointer-types" \
+            -j$(nproc) modules
 
           # بناء ملف 8188eu.ko فقط
           make -C ~/out M=~/rtl8188eus \

@@ -1,0 +1,67 @@
+name: Build RTL8188EUS GKI Modules
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /usr/local/lib/android
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 bc build-essential libssl-dev flex bison
+          mkdir -p ~/.bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/.bin/repo
+          chmod a+rx ~/.bin/repo
+          echo "$HOME/.bin" >> $GITHUB_PATH
+
+      - name: Sync Android15 6.6 GKI source (shallow)
+        run: |
+          mkdir -p ~/gki && cd ~/gki
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6 --depth=1
+          repo sync -c -j$(nproc) --no-tags --no-clone-bundle
+
+      - name: Add rtl8188eus driver
+        run: |
+          cd ~/gki/common/drivers/net/wireless/realtek
+          git clone --depth=1 https://github.com/aircrack-ng/rtl8188eus.git
+          echo 'source "drivers/net/wireless/realtek/rtl8188eus/Kconfig"' >> Kconfig
+          echo 'obj-$(CONFIG_RTL8188EU) += rtl8188eus/' >> Makefile
+
+      - name: Enable modules in gki_defconfig
+        run: |
+          cd ~/gki/common/arch/arm64/configs
+          cat << 'EOF' >> gki_defconfig
+          CONFIG_CFG80211=m
+          CONFIG_CFG80211_WEXT=y
+          CONFIG_MAC80211=m
+          CONFIG_MAC80211_MESH=y
+          CONFIG_RTL8188EU=m
+          EOF
+
+      - name: Build modules with Bazel
+        run: |
+          cd ~/gki
+          tools/bazel run //common:kernel_aarch64_dist -- --destdir=out_dist
+
+      - name: Collect .ko files
+        run: |
+          mkdir -p ~/ko_files
+          find ~/gki/out_dist ~/gki/bazel-bin -name "cfg80211.ko" -o -name "mac80211.ko" -o -name "8188eu.ko" -exec cp {} ~/ko_files/ \;
+          ls -la ~/ko_files
+
+      - name: Upload .ko Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtl8188eus-ko-modules
+          path: ~/ko_files/*.ko

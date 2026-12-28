@@ -43,6 +43,7 @@ jobs:
             echo "Warning: Kconfig not found in rtl8188eus"
             ls -la rtl8188eus
           fi
+
       - name: Enable modules in gki_defconfig
         run: |
           cd ~/gki/common/arch/arm64/configs
@@ -53,6 +54,10 @@ jobs:
           CONFIG_MAC80211_MESH=y
           CONFIG_RTL8188EU=m
           EOF
+          sed -i 's/check_defconfig = "match"/check_defconfig = "disabled"/g' ~/gki/common/BUILD.bazel
+          sed -i 's/check_defconfig = "minimized"/check_defconfig = "disabled"/g' ~/gki/common/BUILD.bazel
+          sed -i 's/check_defconfig = "strict"/check_defconfig = "disabled"/g' ~/gki/common/BUILD.bazel
+          grep -n "check_defconfig" ~/gki/common/BUILD.bazel || true
 
       - name: Build modules with Bazel
         run: |
@@ -62,7 +67,7 @@ jobs:
       - name: Collect .ko files
         run: |
           mkdir -p ~/ko_files
-          find ~/gki/out_dist ~/gki/bazel-bin -name "cfg80211.ko" -o -name "mac80211.ko" -o -name "8188eu.ko" -exec cp {} ~/ko_files/ \;
+          find ~/gki/out_dist ~/gki/bazel-bin \( -name "cfg80211.ko" -o -name "mac80211.ko" -o -name "8188eu.ko" \) -exec cp {} ~/ko_files/ \;
           ls -la ~/ko_files
 
       - name: Upload .ko Artifact

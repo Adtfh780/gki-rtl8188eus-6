@@ -36,6 +36,7 @@ jobs:
           cd ~/gki/common/drivers/net/wireless/realtek
           git clone --depth=1 https://github.com/aircrack-ng/rtl8188eus.git
           if [ -f rtl8188eus/Kconfig ]; then
+            sed -i 's/---help---/help/g' rtl8188eus/Kconfig
             sed -i '/^endif/i source "drivers/net/wireless/realtek/rtl8188eus/Kconfig"' Kconfig
             echo 'obj-$(CONFIG_RTL8188EU) += rtl8188eus/' >> Makefile
           else

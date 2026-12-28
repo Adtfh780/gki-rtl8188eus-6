@@ -59,9 +59,9 @@ jobs:
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
           scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -e CFG80211_WEXT
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) modules_prepare
+          make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) Image modules
 
-          # بناء ملف 8188eu.ko مع تعريفات ARM64 و Little Endian
+          # بناء ملف 8188eu.ko مع ربطه بملف Module.symvers
           make -C ~/out M=~/rtl8188eus \
             ARCH=arm64 \
             LLVM=1 \
@@ -69,6 +69,7 @@ jobs:
             CONFIG_RTL8188EU=m \
             CONFIG_PLATFORM_I386_PC=n \
             CONFIG_PLATFORM_ARM64_RPI=y \
+            KBUILD_MODPOST_WARN=1 \
             KCFLAGS="-DCONFIG_LITTLE_ENDIAN -DODM_ENDIAN_TYPE=ODM_ENDIAN_LITTLE -Wno-error -Wno-undef -Wno-unused-function -Wno-unused-variable -Wno-address -Wno-incompatible-pointer-types" \
             -j$(nproc) modules
 

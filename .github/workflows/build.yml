@@ -65,6 +65,8 @@ jobs:
             sed -i 's/---help---/help/g' Kconfig
           fi
           sed -i 's/EXTRA_CFLAGS += -Werror/EXTRA_CFLAGS += -Wno-error/g' Makefile || true
+
+          # تعطيل filp_open و kernel_read لتفادي حظر GKI
           python3 - << 'PYEOF'
           import glob, re
           stub = (
@@ -90,6 +92,202 @@ jobs:
           PYEOF
           grep -rnE "\b(filp_open|kernel_read)\s*\(" --include="*.c" --include="*.h" . || echo "Clean: no filp_open/kernel_read left"
 
+          # إصلاح kCFI في دوال tasklet_init (بما فيها usb_recv_tasklet و usb_xmit_tasklet)
+          echo "=== BEFORE kCFI tasklet patch ==="
+          grep -rnE "tasklet_init|tasklet_setup|usb_recv_tasklet|usb_xmit_tasklet" --include="*.c" --include="*.h" . || true
+          python3 - << 'PYEOF'
+          import glob, hashlib, re
+
+          def strip_leading_casts(e):
+              e = e.strip()
+              while e.startswith("("):
+                  depth, end = 0, -1
+                  for i, ch in enumerate(e):
+                      if ch == "(":
+                          depth += 1
+                      elif ch == ")":
+                          depth -= 1
+                          if depth == 0:
+                              end = i
+                              break
+                  if end == -1:
+                      break
+                  rest = e[end + 1:].strip()
+                  e = rest if rest else e[1:end].strip()
+              e = e.lstrip("&").strip()
+              return e if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", e) else None
+
+          def split_args(s):
+              args, buf, depth = [], [], 0
+              for ch in s:
+                  if ch in "([{":
+                      depth += 1
+                  elif ch in ")]}":
+                      depth -= 1
+                  if ch == "," and depth == 0:
+                      args.append("".join(buf).strip())
+                      buf = []
+                  else:
+                      buf.append(ch)
+              if buf:
+                  args.append("".join(buf).strip())
+              return args
+
+          def find_matching_brace(text, open_idx):
+              i, n, depth = open_idx, len(text), 0
+              while i < n:
+                  c = text[i]
+                  if c == "/" and i + 1 < n and text[i + 1] == "/":
+                      nl = text.find("\n", i + 2)
+                      i = n if nl == -1 else nl + 1
+                      continue
+                  if c == "/" and i + 1 < n and text[i + 1] == "*":
+                      end = text.find("*/", i + 2)
+                      i = n if end == -1 else end + 2
+                      continue
+                  if c in ('"', "'"):
+                      q = c
+                      i += 1
+                      while i < n:
+                          if text[i] == "\\":
+                              i += 2
+                              continue
+                          if text[i] == q:
+                              i += 1
+                              break
+                          i += 1
+                      continue
+                  if c == "{":
+                      depth += 1
+                  elif c == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+                  i += 1
+              return -1
+
+          def find_tasklet_calls(text):
+              out = []
+              for m in re.finditer(r"\btasklet_init\s*\(", text):
+                  line_start = text.rfind("\n", 0, m.start()) + 1
+                  line_prefix = text[line_start:m.start()]
+                  if "//" in line_prefix or re.search(r"#\s*define\b", line_prefix):
+                      continue
+                  if re.search(r"(\bvoid|\bstatic|\bextern)\s+$", line_prefix):
+                      continue
+                  before = text[:m.start()]
+                  if before.rfind("/*") > before.rfind("*/"):
+                      continue
+                  open_idx = m.end() - 1
+                  depth, close_idx = 0, -1
+                  for i in range(open_idx, len(text)):
+                      if text[i] == "(":
+                          depth += 1
+                      elif text[i] == ")":
+                          depth -= 1
+                          if depth == 0:
+                              close_idx = i
+                              break
+                  if close_idx != -1:
+                      args = split_args(text[open_idx + 1:close_idx])
+                      if len(args) == 3:
+                          out.append((m.start(), close_idx + 1, args))
+              return out
+
+          c_files = sorted(glob.glob("**/*.c", recursive=True))
+          file_texts = {}
+          target_fns = set()
+          changed = set()
+
+          for p in c_files:
+              with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                  t = f.read()
+              file_texts[p] = t
+              for _, _, args in find_tasklet_calls(t):
+                  fn = strip_leading_casts(args[1])
+                  if fn:
+                      target_fns.add(fn)
+                      print(f"Found tasklet_init callback: {fn} in {p}")
+
+          global_wraps = {}
+          local_wraps = {}
+
+          for p in c_files:
+              t = file_texts[p]
+              inserts = []
+              for fn in sorted(target_fns):
+                  pat = re.compile(
+                      r"(?:^|[;\n}])[ \t]*((?:static[ \t]+)?(?:inline[ \t]+)?(?:void|VOID)[ \t]+"
+                      + re.escape(fn)
+                      + r"[ \t]*\(([^)]*)\)\s*\{)",
+                      re.M,
+                  )
+                  for m in pat.finditer(t):
+                      before = t[:m.start()]
+                      if before.rfind("/*") > before.rfind("*/"):
+                          continue
+                      hdr = m.group(1)
+                      param = re.sub(r"\s+", " ", m.group(2).strip())
+                      if re.match(r"^unsigned long(?:\s+[A-Za-z_][A-Za-z0-9_]*)?$", param):
+                          print(f"Already CFI-safe: {fn}({param}) in {p}")
+                          continue
+                      close_brace = find_matching_brace(t, m.end() - 1)
+                      if close_brace == -1:
+                          continue
+                      is_static = bool(re.search(r"\bstatic\b", hdr))
+                      if is_static:
+                          h = hashlib.md5(p.encode()).hexdigest()[:6]
+                          wname = f"__cfi_tl_{h}_{fn}"
+                          local_wraps[(p, fn)] = wname
+                      else:
+                          wname = f"__cfi_tl_{fn}"
+                          global_wraps[fn] = wname
+                      if param in ("", "void"):
+                          body = f"{fn}();"
+                      else:
+                          if "*" in param:
+                              ptype = re.sub(r"[A-Za-z_][A-Za-z0-9_]*$", "", param).strip()
+                          else:
+                              ptype = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*$", "", param).strip()
+                          if not ptype:
+                              ptype = param
+                          body = f"{fn}(({ptype})__cfi_d);"
+                      tramp = f"\n/* kCFI trampoline */\nvoid {wname}(unsigned long __cfi_d) {{ {body} }}\n"
+                      inserts.append((close_brace + 1, tramp))
+                      print(f"Wrapping {fn}({param}) -> {wname} in {p} (static={is_static})")
+              if inserts:
+                  for pos, tramp in sorted(inserts, key=lambda x: x[0], reverse=True):
+                      t = t[:pos] + tramp + t[pos:]
+                  file_texts[p] = t
+                  changed.add(p)
+
+          for p in c_files:
+              t = file_texts[p]
+              reps = []
+              for start, end, args in find_tasklet_calls(t):
+                  fn = strip_leading_casts(args[1])
+                  if not fn:
+                      continue
+                  wname = local_wraps.get((p, fn)) or global_wraps.get(fn)
+                  if not wname:
+                      continue
+                  a0 = args[0]
+                  a2 = args[2] + "\n" if "//" in args[2] else args[2]
+                  rep = f"do {{ extern void {wname}(unsigned long); tasklet_init({a0}, {wname}, (unsigned long)({a2})); }} while (0)"
+                  reps.append((start, end, rep))
+                  print(f"Rewriting tasklet_init call: {fn} -> {wname} in {p}")
+              if reps:
+                  for start, end, rep in sorted(reps, key=lambda x: x[0], reverse=True):
+                      t = t[:start] + rep + t[end:]
+                  file_texts[p] = t
+                  changed.add(p)
+
+          for p in changed:
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(file_texts[p])
+          print(f"Total patched files: {len(changed)}")
+          PYEOF
+
       - name: Prepare kernel headers and build 8188eu.ko
         run: |
           CLANG_DIR=$(ls -d ~/gki/prebuilts/clang/host/linux-x86/clang-* | sort | tail -n 1)
@@ -101,11 +299,9 @@ jobs:
           clang --version
 
           cd ~/gki/common
-          # تثبيت vermagic الكامل بدقة بدون علامة +
           printf '#!/bin/sh\necho "6.6.102-android15-8-g1481f357a31c-ab14794947-4k"\n' > scripts/setlocalversion
           chmod +x scripts/setlocalversion
 
-          # إصلاح خطأ libbpf.c مع إبقاء DEBUG_INFO_BTF و DEBUG_INFO_BTF_MODULES مفعّلين
           sed -i 's/-Werror/-Wno-error/g' tools/bpf/resolve_btfids/Makefile tools/lib/bpf/Makefile 2>/dev/null || true
           python3 - << 'PYEOF'
           p = "tools/lib/bpf/libbpf.c"
@@ -133,7 +329,6 @@ jobs:
             echo "ERROR: Expected 6.6.102-android15-8-g1481f357a31c-ab14794947-4k, got $KREL"
             exit 1
           fi
-          grep -E "CONFIG_(DEBUG_INFO_BTF|MODULE_SIG|MODVERSIONS|CFI_CLANG|LTO_NONE|CFG80211_WEXT|NL80211_TESTMODE)" ~/out/.config || true
 
           set -o pipefail
           if ! make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 KCFLAGS="-Wno-error" HOSTCFLAGS="-Wno-error" -j$(nproc) Image modules 2>&1 | tee ~/kernel_build.log; then
@@ -142,11 +337,14 @@ jobs:
             exit 1
           fi
 
-          if ! make -C ~/out M=~/rtl8188eus ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_RTL8188EU=m CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y KCFLAGS="-DCONFIG_LITTLE_ENDIAN -DODM_ENDIAN_TYPE=ODM_ENDIAN_LITTLE -Wno-error -Wno-undef -Wno-unused-function -Wno-unused-variable -Wno-address -Wno-incompatible-pointer-types" -j$(nproc) modules 2>&1 | tee ~/module_build.log; then
+          if ! make -C ~/out M=~/rtl8188eus ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_RTL8188EU=m CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y KCFLAGS="-DCONFIG_LITTLE_ENDIAN -DODM_ENDIAN_TYPE=ODM_ENDIAN_LITTLE -Wno-error -Wno-undef -Wno-unused-function -Wno-unused-variable -Wno-address -Wno-incompatible-pointer-types -Wcast-function-type-strict -Wincompatible-function-pointer-types" -j$(nproc) modules 2>&1 | tee ~/module_build.log; then
             echo "===== MODULE BUILD ERRORS ====="
             grep -in -C 2 "error" ~/module_build.log | head -n 60 || true
             exit 1
           fi
+
+          echo "===== KCFI / FUNCTION POINTER WARNINGS ====="
+          grep -iE "cast-function-type|incompatible-function-pointer" ~/module_build.log | head -n 80 || echo "None"
 
           llvm-strip --strip-debug ~/rtl8188eus/8188eu.ko || true
           llvm-nm -u ~/rtl8188eus/8188eu.ko | grep -E "filp_open|kernel_read" || echo "Clean: no forbidden symbols"

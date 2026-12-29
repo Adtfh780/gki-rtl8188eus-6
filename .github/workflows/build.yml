@@ -54,7 +54,6 @@ jobs:
             echo "ERROR: Expected SUBLEVEL 102, got $SUBLEVEL"
             exit 1
           fi
-          touch ~/gki/common/.scmversion
 
       - name: Clone rtl8188eus driver
         run: |
@@ -102,11 +101,39 @@ jobs:
           clang --version
 
           cd ~/gki/common
-          sed -i 's/-Werror=/-Wno-error=/g; s/-Werror /-Wno-error /g; s/-Werror$/-Wno-error/g' tools/bpf/resolve_btfids/Makefile tools/lib/bpf/Makefile 2>/dev/null || true
+          # تثبيت vermagic بدقة بدون علامة +
+          printf '#!/bin/sh\necho "-android15-8-g1481f357a31c-ab14794947-4k"\n' > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+
+          # إصلاح خطأ libbpf.c مع إبقاء DEBUG_INFO_BTF و DEBUG_INFO_BTF_MODULES مفعّلين
+          sed -i 's/-Werror/-Wno-error/g' tools/bpf/resolve_btfids/Makefile tools/lib/bpf/Makefile 2>/dev/null || true
+          python3 - << 'PYEOF'
+          p = "tools/lib/bpf/libbpf.c"
+          with open(p, "r") as f:
+              c = f.read()
+          hdr = (
+              "#if defined(__clang__)\n"
+              "#pragma clang diagnostic ignored \"-Wincompatible-pointer-types-discards-qualifiers\"\n"
+              "#elif defined(__GNUC__)\n"
+              "#pragma GCC diagnostic ignored \"-Wdiscarded-qualifiers\"\n"
+              "#endif\n"
+          )
+          if "Wincompatible-pointer-types-discards-qualifiers" not in c:
+              with open(p, "w") as f:
+                  f.write(hdr + c)
+          PYEOF
+
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -d CFG80211_WEXT -e NL80211_TESTMODE -e MODVERSIONS -e CFI_CLANG -d CFI_PERMISSIVE -e LTO_NONE -d LTO_CLANG_FULL -d LTO_CLANG_THIN -d WERROR -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g1481f357a31c-ab14794947-4k"
+          scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -d CFG80211_WEXT -e NL80211_TESTMODE -e MODVERSIONS -e DEBUG_INFO_BTF -e DEBUG_INFO_BTF_MODULES -e MODULE_ALLOW_BTF_MISMATCH -e MODULE_SIG -d MODULE_SIG_FORCE -e CFI_CLANG -d CFI_PERMISSIVE -e LTO_NONE -d LTO_CLANG_FULL -d LTO_CLANG_THIN -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION ""
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "CONFIG_DEBUG_INFO_BTF" ~/out/.config || true
+
+          KREL=$(make -s O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease)
+          echo "=== BUILT KERNEL RELEASE: $KREL ==="
+          if [ "$KREL" != "6.6.102-android15-8-g1481f357a31c-ab14794947-4k" ]; then
+            echo "ERROR: Expected 6.6.102-android15-8-g1481f357a31c-ab14794947-4k, got $KREL"
+            exit 1
+          fi
+          grep -E "CONFIG_(DEBUG_INFO_BTF|MODULE_SIG|MODVERSIONS|CFI_CLANG|LTO_NONE|CFG80211_WEXT|NL80211_TESTMODE)" ~/out/.config || true
 
           set -o pipefail
           if ! make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 KCFLAGS="-Wno-error" HOSTCFLAGS="-Wno-error" -j$(nproc) Image modules 2>&1 | tee ~/kernel_build.log; then
@@ -129,7 +156,8 @@ jobs:
           mkdir -p ~/ko_files
           cp ~/rtl8188eus/8188eu.ko ~/ko_files/
           ls -lh ~/ko_files/8188eu.ko
-          modinfo ~/ko_files/8188eu.ko || true
+          modinfo ~/ko_files/8188eu.ko | grep -E "filename|vermagic|depends" || true
+          modprobe --dump-modversions ~/ko_files/8188eu.ko | grep -E "module_layout|wiphy_new_nm|wiphy_register|ieee80211_get_channel_khz" || true
 
       - name: Upload 8188eu.ko Artifact
         uses: actions/upload-artifact@v4

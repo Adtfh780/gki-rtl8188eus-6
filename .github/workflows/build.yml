@@ -102,9 +102,11 @@ jobs:
           clang --version
 
           cd ~/gki/common
+          sed -i 's/-Werror=/-Wno-error=/g; s/-Werror /-Wno-error /g; s/-Werror$/-Wno-error/g' tools/bpf/resolve_btfids/Makefile tools/lib/bpf/Makefile 2>/dev/null || true
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -d CFG80211_WEXT -e NL80211_TESTMODE -e MODVERSIONS -e CFI_CLANG -d CFI_PERMISSIVE -e LTO_NONE -d LTO_CLANG_FULL -d LTO_CLANG_THIN -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g1481f357a31c-ab14794947-4k"
+          scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -d CFG80211_WEXT -e NL80211_TESTMODE -e MODVERSIONS -e CFI_CLANG -d CFI_PERMISSIVE -e LTO_NONE -d LTO_CLANG_FULL -d LTO_CLANG_THIN -d WERROR -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g1481f357a31c-ab14794947-4k"
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "CONFIG_DEBUG_INFO_BTF" ~/out/.config || true
 
           set -o pipefail
           if ! make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 KCFLAGS="-Wno-error" HOSTCFLAGS="-Wno-error" -j$(nproc) Image modules 2>&1 | tee ~/kernel_build.log; then

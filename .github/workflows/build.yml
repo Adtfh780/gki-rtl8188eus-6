@@ -1,4 +1,4 @@
-name: Build 8188eu.ko Only (android15-6.6.102)
+name: Build 8188eu.ko Only (android15-6.6)
 
 on:
   workflow_dispatch:
@@ -25,27 +25,22 @@ jobs:
           chmod a+rx ~/.bin/repo
           echo "$HOME/.bin" >> $GITHUB_PATH
 
-      - name: Sync Android15 6.6 GKI source and checkout exact 6.6.102 commit
+      - name: Sync Android15 6.6 GKI source and checkout 6.6.102
         run: |
           mkdir -p ~/gki && cd ~/gki
           repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6 --depth=1
           repo sync -c -j$(nproc) --no-tags --no-clone-bundle
-
           cd ~/gki/common
           SHORT_SHA="1481f357a31c"
           FULL_SHA=$(curl -fsSL "https://android.googlesource.com/kernel/common/+/${SHORT_SHA}?format=JSON" | tail -n +2 | python3 -c "import sys,json; print(json.load(sys.stdin)['commit'])" 2>/dev/null || true)
-
           if [ -z "$FULL_SHA" ]; then
-            echo "Gitiles lookup failed, fetching commit history since 2025-07-01..."
             git fetch --shallow-since="2025-07-01" https://android.googlesource.com/kernel/common android15-6.6
             FULL_SHA=$(git rev-parse --verify "${SHORT_SHA}^{commit}" 2>/dev/null || true)
           fi
-
           if [ -z "$FULL_SHA" ]; then
-            echo "ERROR: Could not resolve exact commit ${SHORT_SHA}"
+            echo "ERROR: Could not resolve ${SHORT_SHA}"
             exit 1
           fi
-
           echo "Resolved FULL_SHA=$FULL_SHA"
           if git cat-file -e "${FULL_SHA}^{commit}" 2>/dev/null; then
             git checkout --detach "$FULL_SHA"
@@ -53,7 +48,6 @@ jobs:
             git fetch --depth=1 https://android.googlesource.com/kernel/common "$FULL_SHA"
             git checkout --detach FETCH_HEAD
           fi
-
           head -n 5 Makefile
           SUBLEVEL=$(grep "^SUBLEVEL = " Makefile | awk '{print $3}')
           if [ "$SUBLEVEL" != "102" ]; then
@@ -62,7 +56,7 @@ jobs:
           fi
           touch ~/gki/common/.scmversion
 
-      - name: Clone and patch rtl8188eus driver
+      - name: Clone rtl8188eus driver
         run: |
           cd ~
           rm -rf ~/rtl8188eus
@@ -74,14 +68,12 @@ jobs:
           sed -i 's/EXTRA_CFLAGS += -Werror/EXTRA_CFLAGS += -Wno-error/g' Makefile || true
           python3 - << 'PYEOF'
           import glob, re
-
           stub = (
               "\n#include <linux/fs.h>\n"
               "#include <linux/err.h>\n"
               "static inline struct file *rtw_stub_filp_open(const char *p, int f, umode_t m) { return ERR_PTR(-ENOENT); }\n"
               "static inline ssize_t rtw_stub_kernel_read(struct file *f, void *b, size_t c, loff_t *p) { return 0; }\n"
           )
-
           for path in sorted(glob.glob("**/*.c", recursive=True)):
               with open(path, "r", encoding="utf-8", errors="ignore") as f:
                   text = f.read()
@@ -97,10 +89,9 @@ jobs:
               with open(path, "w", encoding="utf-8") as f:
                   f.write(new_text)
           PYEOF
-          echo "=== Verify remaining filp_open/kernel_read refs ==="
-          grep -rnE "\b(filp_open|kernel_read)\s*\(" --include="*.c" --include="*.h" . || echo "Clean: none left"
+          grep -rnE "\b(filp_open|kernel_read)\s*\(" --include="*.c" --include="*.h" . || echo "Clean: no filp_open/kernel_read left"
 
-      - name: Prepare kernel and build 8188eu.ko
+      - name: Prepare kernel headers and build 8188eu.ko
         run: |
           CLANG_DIR=$(ls -d ~/gki/prebuilts/clang/host/linux-x86/clang-* | sort | tail -n 1)
           if [ -d ~/gki/prebuilts/clang/host/linux-x86/clang-r510928 ]; then
@@ -112,30 +103,24 @@ jobs:
 
           cd ~/gki/common
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          scripts/config --file ~/out/.config \
-            -m CFG80211 -m MAC80211 \
-            -d CFG80211_WEXT \
-            -e NL80211_TESTMODE \
-            -e MODVERSIONS \
-            -e CFI_CLANG -d CFI_PERMISSIVE \
-            -e LTO_NONE -d LTO_CLANG_FULL -d LTO_CLANG_THIN \
-            -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g1481f357a31c-ab14794947-4k"
+          scripts/config --file ~/out/.config -m CFG80211 -m MAC80211 -d CFG80211_WEXT -e NL80211_TESTMODE -e MODVERSIONS -e CFI_CLANG -d CFI_PERMISSIVE -e LTO_NONE -d LTO_CLANG_FULL -d LTO_CLANG_THIN -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g1481f357a31c-ab14794947-4k"
           make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) Image modules
-
-          echo "=== BUILT KERNEL RELEASE ==="
-          cat ~/out/include/config/kernel.release
 
           set -o pipefail
+          if ! make O=~/out ARCH=arm64 LLVM=1 LLVM_IAS=1 KCFLAGS="-Wno-error" HOSTCFLAGS="-Wno-error" -j$(nproc) Image modules 2>&1 | tee ~/kernel_build.log; then
+            echo "===== KERNEL BUILD ERRORS ====="
+            grep -inE "error:|fatal:|Error [0-9]|No rule to make|not found|failed" ~/kernel_build.log | head -n 60 || true
+            exit 1
+          fi
+
           if ! make -C ~/out M=~/rtl8188eus ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_RTL8188EU=m CONFIG_PLATFORM_I386_PC=n CONFIG_PLATFORM_ARM64_RPI=y KCFLAGS="-DCONFIG_LITTLE_ENDIAN -DODM_ENDIAN_TYPE=ODM_ENDIAN_LITTLE -Wno-error -Wno-undef -Wno-unused-function -Wno-unused-variable -Wno-address -Wno-incompatible-pointer-types" -j$(nproc) modules 2>&1 | tee ~/module_build.log; then
-            echo "===== ACTUAL ERRORS ====="
+            echo "===== MODULE BUILD ERRORS ====="
             grep -in -C 2 "error" ~/module_build.log | head -n 60 || true
             exit 1
           fi
 
           llvm-strip --strip-debug ~/rtl8188eus/8188eu.ko || true
-          echo "=== CHECK FORBIDDEN UNDEFINED SYMBOLS ==="
-          llvm-nm -u ~/rtl8188eus/8188eu.ko | grep -E "filp_open|kernel_read" || echo "Clean: no filp_open or kernel_read"
+          llvm-nm -u ~/rtl8188eus/8188eu.ko | grep -E "filp_open|kernel_read" || echo "Clean: no forbidden symbols"
 
       - name: Collect and inspect 8188eu.ko
         run: |

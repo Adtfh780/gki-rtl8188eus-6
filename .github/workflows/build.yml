@@ -287,6 +287,31 @@ jobs:
                   f.write(file_texts[p])
           print(f"Total patched files: {len(changed)}")
           PYEOF
+                    # إصلاح kCFI في دالة الإرسال rtw_xmit_entry (ndo_start_xmit) لمنع الريستارت وقت الحقن
+          echo "=== BEFORE rtw_xmit_entry kCFI patch ==="
+          grep -rnE "rtw_xmit_entry" --include="*.c" --include="*.h" . || true
+          python3 - << 'PYEOF'
+          import glob, re
+
+          for p in sorted(glob.glob("**/*.c", recursive=True) + glob.glob("**/*.h", recursive=True)):
+              with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                  t = f.read()
+              if "rtw_xmit_entry" not in t:
+                  continue
+              orig = t
+              # تغيير نوع الإرجاع والمعاملات في التعريف والتصريح لمطابقة ndo_start_xmit
+              t = re.sub(
+                  r"\b(?:int|s32)\s+rtw_xmit_entry\s*\(\s*[^)]*\)",
+                  "netdev_tx_t rtw_xmit_entry(struct sk_buff *pkt, struct net_device *pnetdev)",
+                  t,
+              )
+              if t != orig:
+                  print(f"Patched rtw_xmit_entry signature in {p}")
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(t)
+          PYEOF
+          echo "=== AFTER rtw_xmit_entry kCFI patch ==="
+          grep -rnE "rtw_xmit_entry" --include="*.c" --include="*.h" . || true
 
       - name: Prepare kernel headers and build 8188eu.ko
         run: |

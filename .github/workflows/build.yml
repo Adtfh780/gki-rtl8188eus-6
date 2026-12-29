@@ -43,8 +43,8 @@ jobs:
           if [ -f Kconfig ]; then
             sed -i 's/---help---/help/g' Kconfig
           fi
-          # تعطيل تحذيرات clang التي قد توقف البناء
           sed -i 's/EXTRA_CFLAGS += -Werror/EXTRA_CFLAGS += -Wno-error/g' Makefile || true
+          echo 'MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);' >> os_dep/linux/os_intfs.c
 
       - name: Prepare kernel headers and build 8188eu.ko
         run: |

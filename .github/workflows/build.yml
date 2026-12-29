@@ -101,8 +101,8 @@ jobs:
           clang --version
 
           cd ~/gki/common
-          # تثبيت vermagic بدقة بدون علامة +
-          printf '#!/bin/sh\necho "-android15-8-g1481f357a31c-ab14794947-4k"\n' > scripts/setlocalversion
+          # تثبيت vermagic الكامل بدقة بدون علامة +
+          printf '#!/bin/sh\necho "6.6.102-android15-8-g1481f357a31c-ab14794947-4k"\n' > scripts/setlocalversion
           chmod +x scripts/setlocalversion
 
           # إصلاح خطأ libbpf.c مع إبقاء DEBUG_INFO_BTF و DEBUG_INFO_BTF_MODULES مفعّلين
